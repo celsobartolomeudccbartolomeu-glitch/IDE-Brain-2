@@ -5,6 +5,7 @@
 // ============================================================
 
 #include "brain_interp.hpp"
+#include <cstring>
 #include <mutex>
 
 namespace brain {
@@ -102,12 +103,15 @@ const std::unordered_map<std::string, std::string> ALIAS_CMATHS = {
     {"seno", "sin"}, {"cosseno", "cos"}, {"tangente", "tan"}
 };
 
+// letras acentuadas (UTF-8, bytes >= 0x80) também contam, como nos nomes do Python
 bool is_ident_start(char c) {
-    return std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalpha(u) || c == '_' || u >= 0x80;
 }
 
 bool is_ident_char(char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || c == '_' || u >= 0x80;
 }
 
 bool is_valid_ident(const std::string& s) {
@@ -314,7 +318,21 @@ std::string normalizar_linha(const std::string& linha) {
     std::string primeira = s.substr(0, sp);
     std::string resto = (sp < s.size()) ? trim(s.substr(sp)) : "";
 
-    if (!parece_atribuicao(s)) {
+    // Só não se traduz quando a própria primeira palavra é o alvo de uma
+    // atribuição (ex.: "para = 3" ou "se[0] = 1"). Assim "inteiro a = 5" e
+    // "para i = 1 ate 3" são traduzidos, mesmo tendo um '='.
+    bool primeira_e_alvo = false;
+    if (parece_atribuicao(s)) {
+        std::string r = resto;
+        if (!r.empty() && r[0] == '[') primeira_e_alvo = true;
+        else if (!r.empty() && r[0] == '=' && !(r.size() > 1 && r[1] == '=')) primeira_e_alvo = true;
+        else {
+            for (const char* op : {"+=", "-=", "*=", "/=", "%=", "//=", "**="}) {
+                if (r.rfind(op, 0) == 0) { primeira_e_alvo = true; break; }
+            }
+        }
+    }
+    if (!primeira_e_alvo) {
         auto it_tipo = ALIAS_TIPO.find(primeira);
         if (it_tipo != ALIAS_TIPO.end() && !resto.empty()) {
             s = it_tipo->second + " " + resto;
@@ -415,7 +433,7 @@ struct FuncaoDef {
 };
 
 struct QuadroFuncao {
-    std::unordered_map<std::string, BrainValor> antes;
+    MapaOrdenado<BrainValor> antes;
     std::unordered_set<std::string> globais;
     std::vector<std::string> params;
 };
@@ -427,7 +445,7 @@ struct InterpretadorBrain {
     std::string pendente_linha;
     size_t idx_entrada = 0;
 
-    std::unordered_map<std::string, BrainValor> variaveis;
+    MapaOrdenado<BrainValor> variaveis;
     std::unordered_map<std::string, FuncaoDef> funcoes;
     std::vector<QuadroFuncao> quadros;
     std::vector<std::string> pilha_funcoes;
@@ -529,34 +547,23 @@ struct InterpretadorBrain {
     }
 
       // --- Interpolação de Strings: "Olá {nome}" ---
+    // "Olá {nome}" -> como o _interpolar do Python: {{ e }} dão { e }; {expr} sem
+    // chavetas lá dentro é avaliado; o resto fica tal como está.
     std::string interpolar_texto(const std::string& raw) {
         std::string out;
         size_t i = 0;
         while (i < raw.size()) {
+            if (raw.compare(i, 2, "{{") == 0) { out.push_back('{'); i += 2; continue; }
+            if (raw.compare(i, 2, "}}") == 0) { out.push_back('}'); i += 2; continue; }
             if (raw[i] == '{') {
-                if (i + 1 < raw.size() && raw[i + 1] == '{') {
-                    out.push_back('{');
-                    i += 2;
+                size_t j = i + 1;
+                while (j < raw.size() && raw[j] != '{' && raw[j] != '}') ++j;
+                if (j < raw.size() && raw[j] == '}' && j > i + 1) {
+                    BrainValor v = eval_seguro(raw.substr(i + 1, j - i - 1));
+                    out += normaliza_resultado(v).to_string();
+                    i = j + 1;
                     continue;
                 }
-                size_t j = i + 1;
-                int nivel = 1;
-                while (j < raw.size() && nivel > 0) {
-                    if (raw[j] == '{') nivel++;
-                    else if (raw[j] == '}') nivel--;
-                    ++j;
-                }
-                if (nivel != 0) throw ErroAvaliacao("chaveta '{' não fechada no texto");
-                std::string expr = raw.substr(i + 1, j - i - 2);
-                BrainValor v = eval_seguro(expr);
-                out += v.to_string();
-                i = j;
-                continue;
-            }
-            if (raw[i] == '}' && i + 1 < raw.size() && raw[i + 1] == '}') {
-                out.push_back('}');
-                i += 2;
-                continue;
             }
             out.push_back(raw[i]);
             ++i;
@@ -564,441 +571,782 @@ struct InterpretadorBrain {
         return out;
     }
 
-    // --- Parser Recursivo Descendente de Expressões ---
+    // --- Avaliador de expressões (segue as regras do eval_seguro do Python) ---
+    // Modos: normal; "mudo" (lado não avaliado de and/or ou comparação em cadeia:
+    // não faz contas mas verifica os nomes, como o Python, que valida todos os
+    // nomes antes de avaliar); "verificar" (só sintaxe e nomes, sem chamadas).
     struct ExprParser {
         InterpretadorBrain& vm;
         const std::string& s;
         size_t pos = 0;
+        int mudo = 0;
+        bool verificar = false;
+        bool checar_nomes = true;
 
         ExprParser(InterpretadorBrain& v, const std::string& str) : vm(v), s(str) {}
 
+        bool ativo() const { return mudo == 0 && !verificar; }
+        [[noreturn]] static void sintaxe() { throw ErroSintaxe("expressão inválida"); }
+        [[noreturn]] static void tipos() { throw ErroAvaliacao("tipos incompatíveis na operação"); }
+
         void skip_ws() {
-            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+            while (pos < s.size()) {
+                unsigned char c = static_cast<unsigned char>(s[pos]);
+                if (std::isspace(c)) { ++pos; continue; }
+                if (c == '#') { pos = s.size(); break; }   // comentário até ao fim
+                break;
+            }
         }
 
-        bool match_str(const std::string& tok) {
+        bool ver(const char* t) {
             skip_ws();
-            if (s.compare(pos, tok.size(), tok) == 0) {
-                if (!tok.empty() && is_ident_char(tok.back()) && pos + tok.size() < s.size() && is_ident_char(s[pos + tok.size()])) {
-                    return false;
-                }
-                pos += tok.size();
-                return true;
-            }
+            return s.compare(pos, std::strlen(t), t) == 0;
+        }
+
+        bool sinal(const char* t) {
+            if (ver(t)) { pos += std::strlen(t); return true; }
             return false;
         }
 
+        bool palavra(const char* w) {
+            skip_ws();
+            size_t n = std::strlen(w);
+            if (s.compare(pos, n, w) != 0) return false;
+            if (pos + n < s.size() && is_ident_char(s[pos + n])) return false;
+            pos += n;
+            return true;
+        }
+
+        bool palavra_em(const char* w, size_t p) const {
+            size_t n = std::strlen(w);
+            if (s.compare(p, n, w) != 0) return false;
+            return !(p + n < s.size() && is_ident_char(s[p + n]));
+        }
+
         BrainValor parse() {
+            BrainValor v = parse_lista_expr();
+            skip_ws();
+            if (pos < s.size()) sintaxe();
+            return v;
+        }
+
+        bool fim_de_grupo() {
+            skip_ws();
+            return pos >= s.size() || s[pos] == ')' || s[pos] == ']' || s[pos] == '}';
+        }
+
+        // a  |  a, b  |  a,   (vírgula faz um tuplo, como no Python)
+        BrainValor parse_lista_expr() {
+            BrainValor primeiro = parse_test();
+            skip_ws();
+            if (pos >= s.size() || s[pos] != ',') return primeiro;
+            auto t = std::make_shared<BrainTupla>();
+            t->itens.push_back(primeiro);
+            while (sinal(",")) {
+                if (fim_de_grupo()) break;
+                t->itens.push_back(parse_test());
+            }
+            if (!ativo()) return BrainValor();
+            return BrainValor(TuplaPtr(t));
+        }
+
+        BrainValor parse_test() {
+            skip_ws();
+            if (palavra_em("lambda", pos)) sintaxe();
             BrainValor v = parse_or();
             skip_ws();
-            if (pos < s.size()) throw ErroAvaliacao("expressão inválida perto de '" + s.substr(pos) + "'");
+            if (palavra_em("if", pos)) sintaxe();      // a if b else c não é permitido
             return v;
         }
 
         BrainValor parse_or() {
-            BrainValor left = parse_and();
-            while (match_str("or")) {
-                BrainValor right = parse_and();
-                left = BrainValor(left.truthy() || right.truthy());
+            BrainValor v = parse_and();
+            while (palavra("or")) {
+                bool curto = ativo() && v.truthy();
+                if (curto) ++mudo;
+                BrainValor r = parse_and();
+                if (curto) --mudo;
+                else if (ativo()) v = r;
             }
-            return left;
+            return v;
         }
 
         BrainValor parse_and() {
-            BrainValor left = parse_not();
-            while (match_str("and")) {
-                BrainValor right = parse_not();
-                left = BrainValor(left.truthy() && right.truthy());
+            BrainValor v = parse_not();
+            while (palavra("and")) {
+                bool curto = ativo() && !v.truthy();
+                if (curto) ++mudo;
+                BrainValor r = parse_not();
+                if (curto) --mudo;
+                else if (ativo()) v = r;
             }
-            return left;
+            return v;
         }
 
         BrainValor parse_not() {
-            if (match_str("not")) {
-                return BrainValor(!parse_not().truthy());
+            if (palavra("not")) {
+                BrainValor v = parse_not();
+                return ativo() ? BrainValor(!v.truthy()) : BrainValor();
             }
             return parse_compare();
         }
 
-        BrainValor parse_compare() {
-            BrainValor left = parse_bitor();
-            while (true) {
-                skip_ws();
-                if (match_str("==")) {
-                    left = BrainValor(left.equals(parse_bitor()));
-                } else if (match_str("!=")) {
-                    left = BrainValor(!left.equals(parse_bitor()));
-                } else if (match_str("<=")) {
-                    BrainValor r = parse_bitor();
-                    left = BrainValor(left.less_than(r) || left.equals(r));
-                } else if (match_str(">=")) {
-                    BrainValor r = parse_bitor();
-                    left = BrainValor(!left.less_than(r));
-                } else if (match_str("<")) {
-                    left = BrainValor(left.less_than(parse_bitor()));
-                } else if (match_str(">")) {
-                    BrainValor r = parse_bitor();
-                    left = BrainValor(r.less_than(left));
-                } else if (match_str("in")) {
-                    BrainValor cont = parse_bitor();
-                    if (cont.is_str() && left.is_str()) {
-                        const auto& cs = std::get<std::string>(cont.dado);
-                        const auto& ls = std::get<std::string>(left.dado);
-                        left = BrainValor(cs.find(ls) != std::string::npos);
-                    } else if (cont.is_lista()) {
-                        const auto& l = *std::get<ListaPtr>(cont.dado);
-                        bool achou = false;
-                        for (const auto& item : l) {
-                            if (item.equals(left)) { achou = true; break; }
-                        }
-                        left = BrainValor(achou);
-                    } else if (cont.is_dict()) {
-                        const auto& d = *std::get<DictPtr>(cont.dado);
-                        left = BrainValor(d.count(left.to_string()) > 0);
-                    } else {
-                        throw ErroAvaliacao("tipos incompatíveis na operação");
-                    }
-                } else {
-                    break;
-                }
+        static bool identico(const BrainValor& a, const BrainValor& b) {
+            if (a.is_null() || b.is_null()) return a.is_null() && b.is_null();
+            if (a.is_bool() || b.is_bool()) return a.is_bool() && b.is_bool() && a.equals(b);
+            if (a.is_lista() && b.is_lista()) return std::get<ListaPtr>(a.dado) == std::get<ListaPtr>(b.dado);
+            if (a.is_dict() && b.is_dict()) return std::get<DictPtr>(a.dado) == std::get<DictPtr>(b.dado);
+            if (a.is_tupla() && b.is_tupla()) return std::get<TuplaPtr>(a.dado) == std::get<TuplaPtr>(b.dado);
+            if (a.is_int() && b.is_int()) {
+                int64_t x = std::get<int64_t>(a.dado);
+                return x == std::get<int64_t>(b.dado) && x >= -5 && x <= 256;   // inteiros pequenos do Python
             }
-            return left;
+            if (a.is_str() && b.is_str()) return a.equals(b);
+            return false;
+        }
+
+        static bool contem(const BrainValor& cont, const BrainValor& item) {
+            if (cont.is_str()) {
+                if (!item.is_str()) tipos();
+                return std::get<std::string>(cont.dado).find(std::get<std::string>(item.dado)) != std::string::npos;
+            }
+            if (cont.is_sequencia()) {
+                for (const auto& x : cont.itens_seq()) if (x.equals(item)) return true;
+                return false;
+            }
+            if (cont.is_dict()) return std::get<DictPtr>(cont.dado)->contains(item);
+            tipos();
+        }
+
+        static bool comparar(const std::string& op, const BrainValor& a, const BrainValor& b) {
+            if (op == "==") return a.equals(b);
+            if (op == "!=") return !a.equals(b);
+            if (op == "<") return a.less_than(b);
+            if (op == ">") return b.less_than(a);
+            if (op == "<=") return a.less_than(b) || a.equals(b);
+            if (op == ">=") return b.less_than(a) || a.equals(b);
+            if (op == "in") return contem(b, a);
+            if (op == "not in") return !contem(b, a);
+            if (op == "is") return identico(a, b);
+            return !identico(a, b);   // is not
+        }
+
+        std::string ler_comparador() {
+            skip_ws();
+            if (pos >= s.size()) return "";
+            for (const char* op : {"==", "!=", "<=", ">="}) {
+                if (s.compare(pos, 2, op) == 0) { pos += 2; return op; }
+            }
+            if (s.compare(pos, 2, "<>") == 0) sintaxe();
+            if (s[pos] == '<' && s.compare(pos, 2, "<<") != 0) { ++pos; return "<"; }
+            if (s[pos] == '>' && s.compare(pos, 2, ">>") != 0) { ++pos; return ">"; }
+            if (palavra_em("in", pos)) { pos += 2; return "in"; }
+            if (palavra_em("not", pos)) {
+                size_t guarda = pos;
+                pos += 3;
+                if (palavra("in")) return "not in";
+                pos = guarda;
+                sintaxe();
+            }
+            if (palavra_em("is", pos)) {
+                pos += 2;
+                if (palavra("not")) return "is not";
+                return "is";
+            }
+            return "";
+        }
+
+        BrainValor parse_compare() {
+            BrainValor esq = parse_bitor();
+            bool algum = false, resultado = true;
+            int mudo_extra = 0;
+            while (true) {
+                std::string op = ler_comparador();
+                if (op.empty()) break;
+                algum = true;
+                BrainValor dir = parse_bitor();
+                if (ativo() && !comparar(op, esq, dir)) {
+                    resultado = false;
+                    ++mudo;          // 1 > 2 < x: o resto da cadeia já não é avaliado
+                    ++mudo_extra;
+                }
+                esq = dir;
+            }
+            mudo -= mudo_extra;
+            if (!algum) return esq;
+            return ativo() ? BrainValor(resultado) : BrainValor();
+        }
+
+        static int64_t int_bits(const BrainValor& v) {
+            if (v.is_bool()) return std::get<bool>(v.dado) ? 1 : 0;
+            if (v.is_int()) return std::get<int64_t>(v.dado);
+            tipos();
+        }
+
+        static bool inteiro_bits(const BrainValor& v) { return v.is_bool() || v.is_inteiro(); }
+
+        BrainValor bit_op(char op, const BrainValor& a, const BrainValor& b) {
+            if (a.is_big() || b.is_big()) {
+                if (!inteiro_bits(a) || !inteiro_bits(b)) tipos();
+                return valor_inteiro(BrainBigInt::bits_op(op, big_de(a), big_de(b)));
+            }
+            int64_t x = int_bits(a), y = int_bits(b);
+            int64_t r = op == '|' ? (x | y) : op == '^' ? (x ^ y) : (x & y);
+            if (a.is_bool() && b.is_bool()) return BrainValor(r != 0);
+            return BrainValor(r);
         }
 
         BrainValor parse_bitor() {
-            BrainValor left = parse_bitxor();
-            while (match_str("|")) {
-                BrainValor r = parse_bitxor();
-                left = BrainValor(left.as_int() | r.as_int());
+            BrainValor v = parse_bitxor();
+            while (true) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '|' && s.compare(pos, 2, "||") != 0) {
+                    ++pos;
+                    BrainValor r = parse_bitxor();
+                    if (ativo()) v = bit_op('|', v, r);
+                } else break;
             }
-            return left;
+            return v;
         }
 
         BrainValor parse_bitxor() {
-            BrainValor left = parse_bitand();
-            while (match_str("^")) {
+            BrainValor v = parse_bitand();
+            while (sinal("^")) {
                 BrainValor r = parse_bitand();
-                left = BrainValor(left.as_int() ^ r.as_int());
+                if (ativo()) v = bit_op('^', v, r);
             }
-            return left;
+            return v;
         }
 
         BrainValor parse_bitand() {
-            BrainValor left = parse_add();
-            while (match_str("&")) {
-                BrainValor r = parse_add();
-                left = BrainValor(left.as_int() & r.as_int());
+            BrainValor v = parse_shift();
+            while (true) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '&' && s.compare(pos, 2, "&&") != 0) {
+                    ++pos;
+                    BrainValor r = parse_shift();
+                    if (ativo()) v = bit_op('&', v, r);
+                } else break;
             }
-            return left;
+            return v;
+        }
+
+        static BrainValor deslocar(bool esquerda, const BrainValor& a, const BrainValor& b) {
+            if (!inteiro_bits(a) || !inteiro_bits(b)) tipos();
+            if (b.is_big()) {
+                if (b.big().neg) throw ErroSintaxe("negative shift count");
+                if (!esquerda) return BrainValor(int64_t{(a.is_big() ? a.big().neg : int_bits(a) < 0) ? -1 : 0});
+                if (a.is_big() || int_bits(a) != 0) throw ErroAvaliacao("número demasiado grande");
+                return BrainValor(int64_t{0});
+            }
+            int64_t n = int_bits(b);
+            if (n < 0) throw ErroSintaxe("negative shift count");
+            if (a.is_big()) {
+                BrainBigInt x = a.big();
+                return valor_inteiro(esquerda ? BrainBigInt::shl(x, static_cast<uint64_t>(n)) : BrainBigInt::shr(x, static_cast<uint64_t>(n)));
+            }
+            int64_t x = int_bits(a);
+            if (!esquerda) {
+                if (n >= 63) return BrainValor(int64_t{x < 0 ? -1 : 0});
+                return BrainValor(x >> n);
+            }
+            if (x == 0) return BrainValor(int64_t{0});
+            if (n < 63) {
+                int64_t r = static_cast<int64_t>(static_cast<uint64_t>(x) << n);
+                if ((r >> n) == x) return BrainValor(r);
+            }
+            return valor_inteiro(BrainBigInt::shl(BrainBigInt::de_i64(x), static_cast<uint64_t>(n)));
+        }
+
+        BrainValor parse_shift() {
+            BrainValor v = parse_add();
+            while (true) {
+                if (sinal("<<")) { BrainValor r = parse_add(); if (ativo()) v = deslocar(true, v, r); }
+                else if (sinal(">>")) { BrainValor r = parse_add(); if (ativo()) v = deslocar(false, v, r); }
+                else break;
+            }
+            return v;
         }
 
         BrainValor parse_add() {
-            BrainValor left = parse_mul();
+            BrainValor v = parse_mul();
             while (true) {
                 skip_ws();
-                if (pos < s.size() && s[pos] == '+' && s.compare(pos, 2, "+=") != 0) {
+                if (pos < s.size() && s[pos] == '+') {
                     ++pos;
-                    left = op_somar(left, parse_mul());
-                } else if (pos < s.size() && s[pos] == '-' && s.compare(pos, 2, "-=") != 0) {
+                    BrainValor r = parse_mul();
+                    if (ativo()) v = op_somar(v, r);
+                } else if (pos < s.size() && s[pos] == '-') {
                     ++pos;
-                    left = op_sub(left, parse_mul());
-                } else {
-                    break;
-                }
+                    BrainValor r = parse_mul();
+                    if (ativo()) v = op_sub(v, r);
+                } else break;
             }
-            return left;
+            return v;
         }
+
         BrainValor parse_mul() {
-            BrainValor left = parse_unary();
+            BrainValor v = parse_unary();
             while (true) {
                 skip_ws();
-                if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '/') {
+                if (pos >= s.size()) break;
+                if (s.compare(pos, 2, "//") == 0) {
                     pos += 2;
-                    left = op_div_int(left, parse_unary());
-                } else if (pos < s.size() && s[pos] == '*' && s.compare(pos, 2, "**") != 0) {
+                    BrainValor r = parse_unary();
+                    if (ativo()) v = op_div_int(v, r);
+                } else if (s[pos] == '*' && s.compare(pos, 2, "**") != 0) {
                     ++pos;
-                    left = op_mult(left, parse_unary());
-                } else if (pos < s.size() && s[pos] == '/') {
+                    BrainValor r = parse_unary();
+                    if (ativo()) v = op_mult(v, r);
+                } else if (s[pos] == '/') {
                     ++pos;
-                    left = op_div(left, parse_unary());
-                } else if (pos < s.size() && s[pos] == '%') {
+                    BrainValor r = parse_unary();
+                    if (ativo()) v = op_div(v, r);
+                } else if (s[pos] == '%') {
                     ++pos;
-                    left = op_mod(left, parse_unary());
-                } else {
-                    break;
-                }
+                    BrainValor r = parse_unary();
+                    if (ativo()) v = op_mod(v, r);
+                } else if (s[pos] == '@') {
+                    ++pos;
+                    parse_unary();
+                    if (ativo()) tipos();
+                } else break;
             }
-            return left;
+            return v;
         }
 
         BrainValor parse_unary() {
             skip_ws();
-            if (pos < s.size() && s[pos] == '-') {
-                ++pos;
+            if (pos < s.size() && (s[pos] == '-' || s[pos] == '+' || s[pos] == '~')) {
+                char op = s[pos++];
                 BrainValor v = parse_unary();
-                if (v.is_int()) return BrainValor(-std::get<int64_t>(v.dado));
-                return BrainValor(-v.as_double());
-            }
-            if (pos < s.size() && s[pos] == '+') {
-                ++pos;
-                return parse_unary();
+                if (!ativo()) return BrainValor();
+                if (op == '~') {
+                    if (v.is_big()) return valor_inteiro(BrainBigInt::subtrair(v.big().negado(), BrainBigInt::de_i64(1)));
+                    return BrainValor(~int_bits(v));
+                }
+                BrainValor n = num_de_bool(v);
+                if (!n.is_num()) tipos();
+                if (op == '+') return n;
+                if (n.is_int()) {
+                    int64_t x = std::get<int64_t>(n.dado);
+                    if (x == INT64_MIN) return valor_inteiro(BrainBigInt::de_i64(x).negado());
+                    return BrainValor(-x);
+                }
+                if (n.is_big()) return valor_inteiro(n.big().negado());
+                return BrainValor(-std::get<double>(n.dado));
             }
             return parse_power();
         }
 
         BrainValor parse_power() {
             BrainValor base = parse_postfix();
-            skip_ws();
-            if (pos + 1 < s.size() && s[pos] == '*' && s[pos + 1] == '*') {
-                pos += 2;
-                return op_pot(base, parse_unary());
+            if (sinal("**")) {
+                BrainValor e = parse_unary();
+                if (ativo()) return op_pot(base, e);
+                return BrainValor();
             }
             return base;
+        }
+
+        // índice de lista/texto: inteiro (ou True/False), como no Python
+        static int64_t indice(const BrainValor& v) {
+            if (v.is_bool()) return std::get<bool>(v.dado) ? 1 : 0;
+            if (v.is_int()) return std::get<int64_t>(v.dado);
+            if (v.is_big()) throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
+            tipos();
+        }
+
+        static int64_t indice_fatia(const BrainValor& v, bool tem, int64_t padrao) {
+            if (!tem || v.is_null()) return padrao;
+            return indice(v);
+        }
+
+        static std::vector<int64_t> posicoes_fatia(int64_t n, bool t1, const BrainValor& v1, bool t2, const BrainValor& v2, bool t3, const BrainValor& v3) {
+            int64_t passo = indice_fatia(v3, t3, 1);
+            if (passo == 0) throw ErroSintaxe("slice step cannot be zero");
+            auto ajustar = [&](bool tem, const BrainValor& v, int64_t padrao) {
+                if (!tem || v.is_null()) return padrao;
+                int64_t i = indice(v);
+                if (i < 0) {
+                    i += n;
+                    if (i < 0) i = passo < 0 ? -1 : 0;
+                } else if (i >= n) {
+                    i = passo < 0 ? n - 1 : n;
+                }
+                return i;
+            };
+            int64_t ini = ajustar(t1, v1, passo < 0 ? n - 1 : 0);
+            int64_t fim = ajustar(t2, v2, passo < 0 ? -1 : n);
+            std::vector<int64_t> out;
+            if (passo > 0) { for (int64_t i = ini; i < fim; i += passo) out.push_back(i); }
+            else { for (int64_t i = ini; i > fim; i += passo) out.push_back(i); }
+            return out;
         }
 
         BrainValor parse_postfix() {
             BrainValor val = parse_primary();
             while (true) {
                 skip_ws();
-                if (pos < s.size() && s[pos] == '[') {
-                    ++pos;
+                if (pos >= s.size()) break;
+                if (s[pos] == '(' || s[pos] == '.') sintaxe();   // chamadas/atributos do Python não são permitidos
+                if (s[pos] != '[') break;
+                ++pos;
+                bool fatia = false;
+                BrainValor partes[3];
+                bool tem[3] = {false, false, false};
+                int k = 0;
+                skip_ws();
+                if (pos < s.size() && s[pos] != ':') { partes[0] = parse_lista_expr(); tem[0] = true; }
+                while (true) {
                     skip_ws();
-                    bool tem_slice = false;
-                    BrainValor idx1(int64_t{0});
-                    bool tem_idx1 = false;
-                    if (pos < s.size() && s[pos] != ':') {
-                        idx1 = parse_or();
-                        tem_idx1 = true;
-                    }
-                    skip_ws();
-                    BrainValor idx2(int64_t{0});
-                    bool tem_idx2 = false;
-                    if (pos < s.size() && s[pos] == ':') {
-                        tem_slice = true;
+                    if (pos < s.size() && s[pos] == ':' && k < 2) {
+                        fatia = true;
                         ++pos;
+                        ++k;
                         skip_ws();
-                        if (pos < s.size() && s[pos] != ']') {
-                            idx2 = parse_or();
-                            tem_idx2 = true;
-                        }
+                        if (pos < s.size() && s[pos] != ':' && s[pos] != ']') { partes[k] = parse_test(); tem[k] = true; }
+                        continue;
                     }
-                    skip_ws();
-                    if (pos >= s.size() || s[pos] != ']') throw ErroAvaliacao("falta fechar ']'");
-                    ++pos;
+                    break;
+                }
+                if (!sinal("]")) sintaxe();
+                if (!fatia && !tem[0]) sintaxe();
+                if (!ativo()) { val = BrainValor(); continue; }
 
-                    if (tem_slice) {
-                        if (val.is_str()) {
-                            const auto& str = std::get<std::string>(val.dado);
-                            int64_t sz = static_cast<int64_t>(str.size());
-                            int64_t a = tem_idx1 ? idx1.as_int() : 0;
-                            int64_t b = tem_idx2 ? idx2.as_int() : sz;
-                            if (a < 0) a = std::max<int64_t>(0, sz + a);
-                            if (b < 0) b = std::max<int64_t>(0, sz + b);
-                            a = std::min<int64_t>(sz, std::max<int64_t>(0, a));
-                            b = std::min<int64_t>(sz, std::max<int64_t>(a, b));
-                            val = BrainValor(str.substr(static_cast<size_t>(a), static_cast<size_t>(b - a)));
-                        } else if (val.is_lista()) {
-                            const auto& l = *std::get<ListaPtr>(val.dado);
-                            int64_t sz = static_cast<int64_t>(l.size());
-                            int64_t a = tem_idx1 ? idx1.as_int() : 0;
-                            int64_t b = tem_idx2 ? idx2.as_int() : sz;
-                            if (a < 0) a = std::max<int64_t>(0, sz + a);
-                            if (b < 0) b = std::max<int64_t>(0, sz + b);
-                            a = std::min<int64_t>(sz, std::max<int64_t>(0, a));
-                            b = std::min<int64_t>(sz, std::max<int64_t>(a, b));
-                            auto sub = std::make_shared<BrainLista>(l.begin() + a, l.begin() + b);
-                            val = BrainValor(sub);
+                if (fatia) {
+                    if (val.is_str()) {
+                        const std::u32string str = utf8_para_u32(std::get<std::string>(val.dado));
+                        std::u32string out;
+                        for (int64_t i : posicoes_fatia(static_cast<int64_t>(str.size()), tem[0], partes[0], tem[1], partes[1], tem[2], partes[2])) out.push_back(str[static_cast<size_t>(i)]);
+                        val = BrainValor(u32_para_utf8(out));
+                    } else if (val.is_sequencia()) {
+                        const auto& l = val.itens_seq();
+                        BrainLista out;
+                        for (int64_t i : posicoes_fatia(static_cast<int64_t>(l.size()), tem[0], partes[0], tem[1], partes[1], tem[2], partes[2])) out.push_back(l[static_cast<size_t>(i)]);
+                        if (val.is_tupla()) {
+                            auto t = std::make_shared<BrainTupla>();
+                            t->itens = std::move(out);
+                            val = BrainValor(TuplaPtr(t));
                         } else {
-                            throw ErroAvaliacao("tipos incompatíveis na operação");
+                            val = BrainValor(std::make_shared<BrainLista>(std::move(out)));
                         }
                     } else {
-                        if (!tem_idx1) throw ErroAvaliacao("índice vazio");
-                        if (val.is_lista()) {
-                            const auto& l = *std::get<ListaPtr>(val.dado);
-                            int64_t idx = idx1.as_int();
-                            if (idx < 0) idx += static_cast<int64_t>(l.size());
-                            if (idx < 0 || idx >= static_cast<int64_t>(l.size())) {
-                                throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
-                            }
-                            val = l[static_cast<size_t>(idx)];
-                        } else if (val.is_str()) {
-                            const auto& str = std::get<std::string>(val.dado);
-                            int64_t idx = idx1.as_int();
-                            if (idx < 0) idx += static_cast<int64_t>(str.size());
-                            if (idx < 0 || idx >= static_cast<int64_t>(str.size())) {
-                                throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
-                            }
-                            val = BrainValor(std::string(1, str[static_cast<size_t>(idx)]));
-                        } else if (val.is_dict()) {
-                            const auto& d = *std::get<DictPtr>(val.dado);
-                            std::string k = idx1.to_string();
-                            auto it = d.find(k);
-                            if (it == d.end()) throw ErroAvaliacao("a chave '" + k + "' não existe");
-                            val = it->second;
-                        } else {
-                            throw ErroAvaliacao("tipos incompatíveis na operação");
-                        }
+                        tipos();
                     }
+                    continue;
+                }
+                const BrainValor& idx = partes[0];
+                if (val.is_dict()) {
+                    const BrainValor* pv = std::get<DictPtr>(val.dado)->get_ptr(idx);
+                    if (pv == nullptr) throw ErroAvaliacao("a chave " + idx.to_string(true) + " não existe");
+                    val = *pv;
+                } else if (val.is_str()) {
+                    const std::u32string str = utf8_para_u32(std::get<std::string>(val.dado));
+                    int64_t i = indice(idx);
+                    if (i < 0) i += static_cast<int64_t>(str.size());
+                    if (i < 0 || i >= static_cast<int64_t>(str.size())) throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
+                    val = BrainValor(u32_para_utf8(std::u32string(1, str[static_cast<size_t>(i)])));
+                } else if (val.is_sequencia()) {
+                    const auto& l = val.itens_seq();
+                    int64_t i = indice(idx);
+                    if (i < 0) i += static_cast<int64_t>(l.size());
+                    if (i < 0 || i >= static_cast<int64_t>(l.size())) throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
+                    BrainValor copia = l[static_cast<size_t>(i)];
+                    val = copia;
                 } else {
-                    break;
+                    tipos();
                 }
             }
             return val;
         }
 
+        static void utf8_push(std::string& out, uint32_t cp) {
+            out += u32_para_utf8(std::u32string(1, static_cast<char32_t>(cp)));
+        }
+
+        // um literal de texto, com os escapes do Python ("\n", "\t", "\x41", "\u00e9"...)
+        std::string ler_texto(bool cru) {
+            char aspa = s[pos++];
+            std::string out;
+            while (true) {
+                if (pos >= s.size()) sintaxe();
+                char c = s[pos];
+                if (c == aspa) { ++pos; break; }
+                if (c != '\\') { out.push_back(c); ++pos; continue; }
+                if (pos + 1 >= s.size()) sintaxe();
+                char nx = s[pos + 1];
+                if (cru) { out.push_back('\\'); out.push_back(nx); pos += 2; continue; }
+                pos += 2;
+                switch (nx) {
+                    case 'n': out.push_back('\n'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '\'': out.push_back('\''); break;
+                    case '"': out.push_back('"'); break;
+                    case 'a': out.push_back('\a'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'v': out.push_back('\v'); break;
+                    case 'x': case 'u': case 'U': {
+                        size_t n = nx == 'x' ? 2 : nx == 'u' ? 4 : 8;
+                        if (pos + n > s.size()) sintaxe();
+                        uint32_t cp = 0;
+                        for (size_t i = 0; i < n; ++i) {
+                            char h = s[pos + i];
+                            if (!std::isxdigit(static_cast<unsigned char>(h))) sintaxe();
+                            cp = cp * 16 + static_cast<uint32_t>(std::isdigit(static_cast<unsigned char>(h)) ? h - '0' : (std::tolower(h) - 'a' + 10));
+                        }
+                        if (cp > 0x10FFFF) sintaxe();
+                        pos += n;
+                        utf8_push(out, cp);
+                        break;
+                    }
+                    default:
+                        if (nx >= '0' && nx <= '7') {
+                            uint32_t cp = static_cast<uint32_t>(nx - '0');
+                            for (int i = 0; i < 2 && pos < s.size() && s[pos] >= '0' && s[pos] <= '7'; ++i) cp = cp * 8 + static_cast<uint32_t>(s[pos++] - '0');
+                            utf8_push(out, cp);
+                        } else {
+                            out.push_back('\\');   // escape desconhecido fica tal como está
+                            out.push_back(nx);
+                        }
+                }
+            }
+            return out;
+        }
+
+        // prefixo de texto (r"..", u"..") seguido de aspas?
+        bool prefixo_texto(size_t& tam, bool& cru) const {
+            size_t i = pos;
+            std::string p;
+            while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i])) && p.size() < 3) p.push_back(static_cast<char>(std::tolower(s[i++])));
+            if (i >= s.size() || (s[i] != '"' && s[i] != '\'')) return false;
+            if (p == "r" || p == "u") { tam = p.size(); cru = p == "r"; return true; }
+            if (p == "f" || p == "b" || p == "rb" || p == "br" || p == "fr" || p == "rf") sintaxe();
+            return false;
+        }
+
+        BrainValor parse_texto() {
+            std::string out;
+            while (true) {
+                skip_ws();
+                if (pos >= s.size()) break;
+                bool cru = false;
+                size_t tam = 0;
+                if (s[pos] == '"' || s[pos] == '\'') {
+                    out += ler_texto(false);
+                } else if (std::isalpha(static_cast<unsigned char>(s[pos])) && prefixo_texto(tam, cru)) {
+                    pos += tam;
+                    out += ler_texto(cru);
+                } else {
+                    break;
+                }
+            }
+            if (!ativo()) return BrainValor();
+            if (out.find('{') != std::string::npos || out.find('}') != std::string::npos) {
+                return BrainValor(vm.interpolar_texto(out));
+            }
+            return BrainValor(out);
+        }
+
+        static int valor_digito(char c) {
+            if (std::isdigit(static_cast<unsigned char>(c))) return c - '0';
+            if (std::isalpha(static_cast<unsigned char>(c))) return std::tolower(c) - 'a' + 10;
+            return 99;
+        }
+
+        BrainValor parse_numero() {
+            size_t ini = pos;
+            if (s[pos] == '0' && pos + 1 < s.size() && std::strchr("xXoObB", s[pos + 1]) != nullptr) {
+                int base = std::tolower(s[pos + 1]) == 'x' ? 16 : std::tolower(s[pos + 1]) == 'o' ? 8 : 2;
+                pos += 2;
+                std::string dig;
+                while (pos < s.size()) {
+                    char c = s[pos];
+                    if (c == '_' && pos + 1 < s.size() && valor_digito(s[pos + 1]) < base) { ++pos; continue; }
+                    int d = valor_digito(c);
+                    if (d >= base) break;
+                    dig.push_back(c);
+                    ++pos;
+                }
+                if (dig.empty() || (pos < s.size() && is_ident_char(s[pos]))) sintaxe();
+                BrainBigInt b;
+                BrainBigInt::de_texto_base(dig, base, b);
+                return valor_inteiro(std::move(b));
+            }
+            std::string limpo;
+            auto ler_digitos = [&]() {
+                bool algum = false;
+                while (pos < s.size()) {
+                    if (std::isdigit(static_cast<unsigned char>(s[pos]))) { limpo.push_back(s[pos++]); algum = true; }
+                    else if (s[pos] == '_' && algum && pos + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[pos + 1]))) ++pos;
+                    else break;
+                }
+                return algum;
+            };
+            bool tem_int = ler_digitos();
+            bool decimal = false;
+            if (pos < s.size() && s[pos] == '.') {
+                decimal = true;
+                limpo.push_back('.');
+                ++pos;
+                bool tem_frac = ler_digitos();
+                if (!tem_int && !tem_frac) sintaxe();
+            }
+            if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+                size_t guarda = pos;
+                std::string guarda_l = limpo;
+                limpo.push_back('e');
+                ++pos;
+                if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) limpo.push_back(s[pos++]);
+                if (!ler_digitos()) { pos = guarda; limpo = guarda_l; sintaxe(); }
+                decimal = true;
+            }
+            if (pos < s.size() && (s[pos] == 'j' || s[pos] == 'J')) throw ErroAvaliacao("números complexos não são suportados");
+            if (pos < s.size() && is_ident_char(s[pos])) sintaxe();
+            if (decimal) return BrainValor(std::strtod(limpo.c_str(), nullptr));
+            if (limpo.size() > 1 && limpo[0] == '0' && limpo.find_first_not_of('0') != std::string::npos) sintaxe();   // 007
+            (void)ini;
+            if (limpo.size() <= 18) return BrainValor(static_cast<int64_t>(std::strtoll(limpo.c_str(), nullptr, 10)));
+            return valor_inteiro(BrainBigInt::de_decimal(limpo));
+        }
+
+        // texto entre parênteses de uma chamada: devolve o interior e avança
+        std::string ler_parenteses() {
+            size_t p_ini = pos + 1;
+            int niv = 1;
+            bool asp = false;
+            ++pos;
+            while (pos < s.size()) {
+                char c = s[pos];
+                if (c == '"') asp = !asp;
+                else if (!asp) {
+                    if (c == '(') niv++;
+                    else if (c == ')' && --niv == 0) break;
+                }
+                ++pos;
+            }
+            if (niv != 0) throw ErroAvaliacao("falta fechar um parêntese");
+            std::string inner = s.substr(p_ini, pos - p_ini);
+            ++pos;
+            return inner;
+        }
+
+        static bool texto_simples(const std::string& a) {
+            return a.size() >= 2 && a.front() == '"' && a.back() == '"' && a.substr(1, a.size() - 2).find('"') == std::string::npos;
+        }
+
         BrainValor parse_primary() {
             skip_ws();
-            if (pos >= s.size()) throw ErroAvaliacao("expressão incompleta");
+            if (pos >= s.size()) sintaxe();
             char c = s[pos];
 
             if (c == '(') {
                 ++pos;
-                BrainValor v = parse_or();
-                skip_ws();
-                if (pos >= s.size() || s[pos] != ')') throw ErroAvaliacao("falta fechar um parêntese");
-                ++pos;
+                if (sinal(")")) {
+                    if (!ativo()) return BrainValor();
+                    return BrainValor(TuplaPtr(std::make_shared<BrainTupla>()));
+                }
+                BrainValor v = parse_lista_expr();
+                if (!sinal(")")) sintaxe();
                 return v;
             }
 
             if (c == '[') {
                 ++pos;
                 auto lista = std::make_shared<BrainLista>();
-                skip_ws();
-                if (pos < s.size() && s[pos] != ']') {
-                    while (true) {
-                        lista->push_back(parse_or());
-                        skip_ws();
-                        if (pos < s.size() && s[pos] == ',') { ++pos; skip_ws(); continue; }
-                        break;
-                    }
+                while (!fim_de_grupo()) {
+                    lista->push_back(parse_test());
+                    if (!sinal(",")) break;
                 }
-                if (pos >= s.size() || s[pos] != ']') throw ErroAvaliacao("falta fechar ']'");
-                ++pos;
+                if (!sinal("]")) sintaxe();
+                if (!ativo()) return BrainValor();
                 return BrainValor(lista);
             }
 
             if (c == '{') {
                 ++pos;
                 auto dict = std::make_shared<BrainDict>();
-                skip_ws();
-                if (pos < s.size() && s[pos] != '}') {
-                    while (true) {
-                        BrainValor k = parse_or();
-                        skip_ws();
-                        if (pos >= s.size() || s[pos] != ':') throw ErroAvaliacao("esperado ':' no dicionário");
-                        ++pos;
-                        BrainValor v = parse_or();
-                        (*dict)[k.to_string()] = v;
-                        skip_ws();
-                        if (pos < s.size() && s[pos] == ',') { ++pos; skip_ws(); continue; }
-                        break;
-                    }
+                while (!fim_de_grupo()) {
+                    BrainValor k = parse_test();
+                    if (!sinal(":")) sintaxe();   // {1, 2} (conjunto) não é permitido
+                    BrainValor v = parse_test();
+                    if (ativo()) dict->set(k, v);
+                    if (!sinal(",")) break;
                 }
-                if (pos >= s.size() || s[pos] != '}') throw ErroAvaliacao("falta fechar '}'");
-                ++pos;
+                if (!sinal("}")) sintaxe();
+                if (!ativo()) return BrainValor();
                 return BrainValor(dict);
             }
 
-            if (c == '"') {
-                ++pos;
-                std::string raw;
-                while (pos < s.size() && s[pos] != '"') {
-                    if (s[pos] == '\\' && pos + 1 < s.size()) {
-                        char nx = s[pos + 1];
-                        if (nx == 'n') raw.push_back('\n');
-                        else if (nx == 't') raw.push_back('\t');
-                        else raw.push_back(nx);
-                        pos += 2;
-                    } else {
-                        raw.push_back(s[pos++]);
-                    }
-                }
-                if (pos >= s.size() || s[pos] != '"') throw ErroAvaliacao("aspas não fechadas");
-                ++pos;
-                if (raw.find('{') != std::string::npos || raw.find('}') != std::string::npos) {
-                    return BrainValor(vm.interpolar_texto(raw));
-                }
-                return BrainValor(raw);
-            }
+            if (c == '"' || c == '\'') return parse_texto();
 
-            if (std::isdigit(static_cast<unsigned char>(c))) {
-                size_t start = pos;
-                bool tem_ponto = false;
-                while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) || (!tem_ponto && s[pos] == '.'))) {
-                    if (s[pos] == '.') tem_ponto = true;
-                    ++pos;
-                }
-                std::string num_s = s.substr(start, pos - start);
-                if (tem_ponto) return BrainValor(std::stod(num_s));
-                return BrainValor(static_cast<int64_t>(std::stoll(num_s)));
+            if (std::isdigit(static_cast<unsigned char>(c)) ||
+                (c == '.' && pos + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[pos + 1])))) {
+                return parse_numero();
             }
 
             if (is_ident_start(c)) {
+                size_t tam = 0;
+                bool cru = false;
+                if (std::isalpha(static_cast<unsigned char>(c)) && prefixo_texto(tam, cru)) return parse_texto();
                 size_t start = pos;
                 while (pos < s.size() && is_ident_char(s[pos])) ++pos;
                 std::string id = s.substr(start, pos - start);
 
-                if (id == "True" || id == "true") return BrainValor(true);
-                if (id == "False" || id == "false") return BrainValor(false);
-                if (id == "None") return BrainValor(nullptr);
+                if (id == "True") return ativo() ? BrainValor(true) : BrainValor();
+                if (id == "False") return ativo() ? BrainValor(false) : BrainValor();
+                if (id == "None") return BrainValor();
 
-                if (id == "call") {
-                    skip_ws();
-                    size_t fn_start = pos;
-                    while (pos < s.size() && is_ident_char(s[pos])) ++pos;
-                    std::string fn_nome = s.substr(fn_start, pos - fn_start);
-                    skip_ws();
-                    if (pos < s.size() && s[pos] == '(') {
-                        size_t p_ini = pos + 1;
-                        int niv = 1;
-                        bool asp = false;
-                        ++pos;
-                        while (pos < s.size() && niv > 0) {
-                            if (s[pos] == '"' && s[pos - 1] != '\\') asp = !asp;
-                            else if (!asp) {
-                                if (s[pos] == '(') niv++;
-                                else if (s[pos] == ')') niv--;
-                            }
-                            ++pos;
-                        }
-                        if (niv != 0) throw ErroAvaliacao("falta fechar um parêntese");
-                        std::string inner = s.substr(p_ini, pos - p_ini - 1);
-                        auto res = vm.chamar_funcao(fn_nome + "(" + inner + ")");
-                        if (!res.first) throw ErroAvaliacao("", true);
-                        if (res.second.is_null()) {
-                            vm.mostrar_erro("Erro: A função não devolveu nenhum valor (falta return)");
-                            throw ErroAvaliacao("", true);
-                        }
-                        return res.second;
+                static const std::unordered_set<std::string> RESERVADAS = {
+                    "and", "or", "not", "in", "is", "if", "else", "elif", "lambda", "for", "while", "def", "class",
+                    "return", "import", "from", "as", "with", "yield", "pass", "break", "continue", "del", "global",
+                    "nonlocal", "assert", "try", "except", "finally", "raise", "async", "await"};
+                if (RESERVADAS.count(id)) sintaxe();
+
+                size_t p_call = pos, fn_start = 0;
+                bool e_chamada = false;
+                if (id == "call" && p_call < s.size() && std::isspace(static_cast<unsigned char>(s[p_call]))) {
+                    while (p_call < s.size() && std::isspace(static_cast<unsigned char>(s[p_call]))) ++p_call;
+                    fn_start = p_call;
+                    while (p_call < s.size() && is_ident_char(s[p_call])) ++p_call;
+                    e_chamada = p_call > fn_start && p_call < s.size() && s[p_call] == '(';
+                }
+                if (e_chamada) {
+                    // call nome(args): como no Python, a chamada é feita mesmo num lado não avaliado
+                    size_t p = p_call;
+                    std::string fn_nome = s.substr(fn_start, p - fn_start);
+                    pos = p;
+                    std::string inner = ler_parenteses();
+                    if (verificar) return BrainValor();
+                    auto res = vm.chamar_funcao(fn_nome + "(" + inner + ")");
+                    if (!res.first) throw ErroAvaliacao("", true);
+                    if (res.second.is_null()) {
+                        vm.mostrar_erro("Erro: A função não devolveu nenhum valor (falta return)");
+                        throw ErroAvaliacao("", true);
                     }
+                    return res.second;
                 }
 
-                skip_ws();
-                if (pos < s.size() && s[pos] == '.') {
-                    ++pos;
-                    size_t sub_start = pos;
-                    while (pos < s.size() && is_ident_char(s[pos])) ++pos;
-                    std::string sub = s.substr(sub_start, pos - sub_start);
-                    skip_ws();
-                    if (pos < s.size() && s[pos] == '(') {
-                        size_t p_ini = pos + 1;
-                        int niv = 1;
-                        bool asp = false;
-                        ++pos;
-                        while (pos < s.size() && niv > 0) {
-                            if (s[pos] == '"' && s[pos - 1] != '\\') asp = !asp;
-                            else if (!asp) {
-                                if (s[pos] == '(') niv++;
-                                else if (s[pos] == ')') niv--;
-                            }
-                            ++pos;
+                static const std::unordered_set<std::string> LIBS = {"lista", "texto", "converter", "aleatorio", "ficheiro", "dicionario"};
+                if (LIBS.count(id) && pos < s.size() && s[pos] == '.') {
+                    size_t p = pos + 1, sub_start = p;
+                    while (p < s.size() && is_ident_char(s[p])) ++p;
+                    if (p > sub_start && p < s.size() && s[p] == '(') {
+                        std::string sub = s.substr(sub_start, p - sub_start);
+                        pos = p;
+                        std::string inner = ler_parenteses();
+                        if (verificar) return BrainValor();
+                        // como texto_biblioteca do Python: lista.add(l, 1 + 1) -> lista.add l (1 + 1)
+                        std::string texto = id + "." + sub;
+                        for (const auto& a0 : dividir_topo(inner, ',')) {
+                            std::string a = trim(a0);
+                            texto += " " + ((texto_simples(a) || is_valid_ident(a)) ? a : "(" + a + ")");
                         }
-                        if (niv != 0) throw ErroAvaliacao("falta fechar um parêntese");
-                        std::string inner = s.substr(p_ini, pos - p_ini - 1);
-                        auto raw_args = dividir_topo(inner, ',');
-                        std::vector<BrainValor> vargs;
-                        for (const auto& a : raw_args) vargs.push_back(vm.eval_seguro(a));
-                        auto r = vm.rt.chamar_biblioteca(id, sub, vargs);
+                        auto r = vm.executar_biblioteca_linha(texto);
+                        if (!r.ok) throw ErroAvaliacao("", true);
                         if (!r.tem_valor) {
                             vm.mostrar_erro("Erro: este comando não devolve nenhum valor");
                             throw ErroAvaliacao("", true);
@@ -1007,21 +1355,58 @@ struct InterpretadorBrain {
                     }
                 }
 
+                {
+                    size_t p = pos;
+                    while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+                    if (p < s.size() && s[p] == '(') sintaxe();   // abs(1): funções do Python não são permitidas
+                }
                 auto it = vm.variaveis.find(id);
                 if (it == vm.variaveis.end()) {
+                    if (!checar_nomes) return BrainValor();
                     throw ErroAvaliacao("a variável '" + id + "' não existe");
                 }
+                if (!ativo()) return BrainValor();
                 return it->second;
             }
 
-            throw ErroAvaliacao("caractere inesperado na expressão: '" + std::string(1, c) + "'");
+            sintaxe();
         }
     };
 
+    // int(x) do Python (for i = "3" to 5, for i = 2.9 to 5...)
+    static int64_t int_python(const BrainValor& v) {
+        if (v.is_bool()) return std::get<bool>(v.dado) ? 1 : 0;
+        if (v.is_int()) return std::get<int64_t>(v.dado);
+        if (v.is_float()) {
+            double d = std::get<double>(v.dado);
+            if (std::isnan(d) || std::isinf(d) || std::fabs(d) >= 9.2e18) throw ErroSintaxe("int");
+            return static_cast<int64_t>(d);
+        }
+        if (v.is_str()) {
+            int64_t r;
+            if (py_int_texto(std::get<std::string>(v.dado), r)) return r;
+        }
+        throw ErroSintaxe("int");
+    }
+
     BrainValor eval_seguro(const std::string& expr) {
-        std::string norm = normalizar_linha(expr);
+        std::string norm = normalizar_linha(trim(expr));
         ExprParser p(*this, norm);
-        return p.parse();
+        try {
+            return p.parse();
+        } catch (const ErroAvaliacao& e) {
+            if (e.mostrada) throw;
+            // O Python primeiro valida a sintaxe e os nomes e só depois calcula:
+            // se a expressão estiver mal escrita, esse erro tem prioridade.
+            ExprParser v(*this, norm);
+            v.verificar = true;
+            v.checar_nomes = false;
+            v.parse();              // 1.º a sintaxe
+            ExprParser n(*this, norm);
+            n.verificar = true;
+            n.parse();              // 2.º os nomes
+            throw;
+        }
     }
 
     BrainValor avaliar_expressao(const std::string& expr) {
@@ -1029,8 +1414,8 @@ struct InterpretadorBrain {
             return eval_seguro(expr);
         } catch (const ErroAvaliacao&) {
             throw;
-        } catch (...) {
-            return BrainValor(expr);
+        } catch (const ErroSintaxe&) {
+            return BrainValor(trim(expr));
         }
     }
 
@@ -1121,36 +1506,55 @@ struct InterpretadorBrain {
         }
         auto it = variaveis.find(a.nome);
         if (it == variaveis.end()) throw ErroAvaliacao("a variável '" + a.nome + "' não existe");
+        // como no Python: cont = cont[i] ... ; cont[último] = v
+        auto posicao = [](const BrainValor& idx) -> int64_t {
+            if (idx.is_bool()) return std::get<bool>(idx.dado) ? 1 : 0;
+            if (idx.is_int()) return std::get<int64_t>(idx.dado);
+            if (idx.is_big()) throw ErroAvaliacao("posição fora do intervalo da lista ou do texto");
+            throw ErroAvaliacao("posição inválida");
+        };
+        auto chave_ok = [](const BrainValor& k) {
+            try { (void)chave_hash(k); } catch (const ErroAvaliacao&) { throw ErroAvaliacao("posição inválida"); }
+        };
+        BrainValor atual = it->second;   // partilha as listas/dicionários (são ponteiros)
         BrainValor* cont = &it->second;
         for (size_t k = 0; k + 1 < a.idxs.size(); ++k) {
             BrainValor idx = eval_seguro(a.idxs[k]);
-            if (cont->is_lista()) {
-                auto& l = *std::get<ListaPtr>(cont->dado);
-                int64_t p = idx.as_int();
+            if (cont->is_sequencia() && !cont->is_str()) {
+                bool lista = cont->is_lista();
+                const BrainLista& l = cont->itens_seq();
+                int64_t p = posicao(idx);
                 if (p < 0) p += static_cast<int64_t>(l.size());
                 if (p < 0 || p >= static_cast<int64_t>(l.size())) throw ErroAvaliacao("posição fora do intervalo da lista");
-                cont = &l[static_cast<size_t>(p)];
+                if (lista) cont = &std::get<ListaPtr>(cont->dado)->at(static_cast<size_t>(p));
+                else { atual = l[static_cast<size_t>(p)]; cont = &atual; }
+            } else if (cont->is_str()) {
+                const std::u32string str = utf8_para_u32(std::get<std::string>(cont->dado));
+                int64_t p = posicao(idx);
+                if (p < 0) p += static_cast<int64_t>(str.size());
+                if (p < 0 || p >= static_cast<int64_t>(str.size())) throw ErroAvaliacao("posição fora do intervalo da lista");
+                atual = BrainValor(u32_para_utf8(std::u32string(1, str[static_cast<size_t>(p)])));
+                cont = &atual;
             } else if (cont->is_dict()) {
-                auto& d = *std::get<DictPtr>(cont->dado);
-                std::string key = idx.to_string();
-                auto dit = d.find(key);
-                if (dit == d.end()) throw ErroAvaliacao("a chave '" + key + "' não existe");
-                cont = &dit->second;
+                chave_ok(idx);
+                BrainValor* dv = std::get<DictPtr>(cont->dado)->get_mut(idx);
+                if (dv == nullptr) throw ErroAvaliacao("a chave " + idx.to_string(true) + " não existe");
+                cont = dv;
             } else {
-                throw ErroAvaliacao("'" + a.nome + "' não permite alterar por posição");
+                throw ErroAvaliacao("posição inválida");
             }
         }
         BrainValor ultimo = eval_seguro(a.idxs.back());
         if (cont->is_str()) throw ErroAvaliacao("um texto não se altera por posição (use texto.trocar)");
         if (cont->is_lista()) {
             auto& l = *std::get<ListaPtr>(cont->dado);
-            int64_t p = ultimo.as_int();
+            int64_t p = posicao(ultimo);
             if (p < 0) p += static_cast<int64_t>(l.size());
             if (p < 0 || p >= static_cast<int64_t>(l.size())) throw ErroAvaliacao("posição fora do intervalo da lista");
             l[static_cast<size_t>(p)] = v;
         } else if (cont->is_dict()) {
-            auto& d = *std::get<DictPtr>(cont->dado);
-            d[ultimo.to_string()] = v;
+            chave_ok(ultimo);
+            std::get<DictPtr>(cont->dado)->set(ultimo, v);
         } else {
             throw ErroAvaliacao("'" + a.nome + "' não permite alterar por posição");
         }
@@ -1160,7 +1564,7 @@ struct InterpretadorBrain {
         if (op == "+")  return op_somar(a, b);
         if (op == "-")  return op_sub(a, b);
         if (op == "*")  return op_mult(a, b);
-        if (op == "/")  return op_div(a, b);
+        if (op == "/")  return normaliza_resultado(op_div(a, b));
         if (op == "//") return op_div_int(a, b);
         if (op == "%")  return op_mod(a, b);
         if (op == "**") return op_pot(a, b);
@@ -1170,7 +1574,8 @@ struct InterpretadorBrain {
     BrainValor valor_argumento(const std::string& token) {
         std::string t = trim(token);
         if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
-            return eval_seguro(t);
+            if (e_literal_simples(t) && (t.find('{') != std::string::npos || t.find('}') != std::string::npos)) return eval_seguro(t);
+            return BrainValor(t.substr(1, t.size() - 2));
         }
         return avaliar_expressao(t);
     }
@@ -1181,6 +1586,21 @@ struct InterpretadorBrain {
         bool tem_valor = false;
         bool mostrar_direto = false;
     };
+
+    // "(a, b)" é um só grupo; "(1) (100)" são dois argumentos separados
+    static bool parenteses_unico_grupo(const std::string& t) {
+        int niv = 0;
+        bool asp = false;
+        for (size_t i = 0; i < t.size(); ++i) {
+            char c = t[i];
+            if (c == '"') asp = !asp;
+            else if (!asp) {
+                if (c == '(') ++niv;
+                else if (c == ')' && --niv == 0) return i + 1 == t.size();
+            }
+        }
+        return false;
+    }
 
     ResLibExec executar_biblioteca_linha(const std::string& texto) {
         std::string s = trim(texto);
@@ -1193,14 +1613,25 @@ struct InterpretadorBrain {
         std::string resto = (sp < s.size()) ? trim(s.substr(sp)) : "";
 
         std::vector<std::string> raw_args;
-        if (resto.size() >= 2 && resto.front() == '(' && resto.back() == ')') {
+        if (resto.size() >= 2 && resto.front() == '(' && resto.back() == ')' && parenteses_unico_grupo(resto)) {
             raw_args = dividir_topo(resto.substr(1, resto.size() - 2), ',');
         } else {
             raw_args = dividir_topo(resto);
         }
 
         try {
+            static const std::unordered_set<std::string> LISTA_ALTERA = {
+                "add", "inserir", "remover", "tirar", "ordenar", "inverter", "limpar"};
+            if ((lib == "lista" && LISTA_ALTERA.count(fn)) || (lib == "aleatorio" && fn == "misturar")) {
+                if (!raw_args.empty() && is_valid_ident(raw_args[0])) {
+                    auto vit = variaveis.find(raw_args[0]);
+                    if (vit == variaveis.end() || !vit->second.is_lista()) {
+                        throw ErroAvaliacao("'" + raw_args[0] + "' não é uma lista (crie com " + raw_args[0] + " = [])");
+                    }
+                }
+            }
             std::vector<BrainValor> vargs;
+            // como no Python, os argumentos passam pelo cálculo de valores (2.0 -> 2)
             for (const auto& a : raw_args) vargs.push_back(valor_argumento(a));
             auto r = rt.chamar_biblioteca(lib, fn, vargs);
             return {true, r.valor, r.tem_valor, r.mostrar_direto};
@@ -1215,10 +1646,30 @@ struct InterpretadorBrain {
         std::string nome;
         std::vector<std::string> args;
 
-        size_t p_open = s.find('(');
-        if (p_open != std::string::npos && s.back() == ')') {
-            nome = trim(s.substr(0, p_open));
-            args = dividir_topo(s.substr(p_open + 1, s.size() - p_open - 2), ',');
+        // Forma com parênteses só quando o '(' vem colado ao nome e fecha no fim:
+        //   call somar(4, 5)   -> 2 argumentos
+        //   call fat (n - 1)   -> 1 argumento: (n - 1)
+        //   call somar (1 + 1) x -> 2 argumentos: (1 + 1) e x
+        size_t nome_fim = 0;
+        while (nome_fim < s.size() && is_ident_char(s[nome_fim])) ++nome_fim;
+        bool forma_parenteses = false;
+        if (nome_fim > 0 && nome_fim < s.size() && s[nome_fim] == '(' && s.back() == ')') {
+            int niv = 0;
+            bool asp = false;
+            size_t fecho = std::string::npos;
+            for (size_t k = nome_fim; k < s.size(); ++k) {
+                char ch = s[k];
+                if (ch == '"' && (k == 0 || s[k - 1] != '\\')) asp = !asp;
+                else if (!asp) {
+                    if (ch == '(') niv++;
+                    else if (ch == ')' && --niv == 0) { fecho = k; break; }
+                }
+            }
+            forma_parenteses = (fecho == s.size() - 1);
+        }
+        if (forma_parenteses) {
+            nome = s.substr(0, nome_fim);
+            args = dividir_topo(s.substr(nome_fim + 1, s.size() - nome_fim - 2), ',');
         } else {
             size_t sp = 0;
             while (sp < s.size() && is_ident_char(s[sp])) ++sp;
@@ -1334,9 +1785,35 @@ struct InterpretadorBrain {
         return true;
     }
 
+    // true se for "nome(...)" com o parêntese colado ao nome e a fechar no fim
+    static bool chamada_com_parenteses(const std::string& texto) {
+        std::string s = trim(texto);
+        size_t n = 0;
+        while (n < s.size() && is_ident_char(s[n])) ++n;
+        if (n == 0 || n >= s.size() || s[n] != '(' || s.back() != ')') return false;
+        int niv = 0;
+        bool asp = false;
+        for (size_t k = n; k < s.size(); ++k) {
+            char ch = s[k];
+            if (ch == '"' && s[k - 1] != '\\') asp = !asp;
+            else if (!asp) {
+                if (ch == '(') niv++;
+                else if (ch == ')' && --niv == 0) return k == s.size() - 1;
+            }
+        }
+        return false;
+    }
+
+    static bool e_literal_simples(const std::string& t) {
+        return t.size() >= 2 && t.front() == '"' && t.back() == '"' && t.substr(1, t.size() - 2).find('"') == std::string::npos;
+    }
+
     std::pair<bool, BrainValor> calcular_valor(const std::string& valor_raw) {
         std::string valor = trim(valor_raw);
         if (valor.size() >= 2 && valor.front() == '"' && valor.back() == '"') {
+            if (e_literal_simples(valor) && valor.find('{') == std::string::npos && valor.find('}') == std::string::npos) {
+                return {true, BrainValor(valor.substr(1, valor.size() - 2))};
+            }
             return {true, eval_seguro(valor)};
         }
 
@@ -1356,7 +1833,7 @@ struct InterpretadorBrain {
             }
         }
 
-        if (valor.rfind("call ", 0) == 0 && valor.find('(') == std::string::npos) {
+        if (valor.rfind("call ", 0) == 0 && !comeca_com_chamada_colada(valor.substr(5))) {
             auto r = chamar_funcao(valor.substr(5));
             if (r.first && r.second.is_null()) {
                 mostrar_erro("Erro: A função não devolveu nenhum valor (falta return)");
@@ -1372,7 +1849,7 @@ struct InterpretadorBrain {
                 std::vector<BrainValor> vargs;
                 for (const auto& a : cm_args) vargs.push_back(avaliar_expressao(a));
                 BrainValor r = rt.executar_cmaths_valor(cm_cmd, vargs);
-                if (r.is_float()) r = normalizar_numero(std::get<double>(r.dado));
+                if (r.is_float()) r = normaliza_resultado(r);
                 return {true, r};
             } catch (const ErroAvaliacao& e) {
                 mostrar_erro("Erro: " + std::string(e.what()));
@@ -1380,14 +1857,76 @@ struct InterpretadorBrain {
             }
         }
 
+        // Como no Python: x = 10 / 2 guarda 5.0 (só se arredonda ao mostrar)
         return {true, avaliar_expressao(valor)};
+    }
+
+    // "nome(" com o parêntese colado: a chamada faz parte de uma expressão
+    // (ex.: call dobro(4) + 1) e é tratada pelo avaliador de expressões.
+    static bool comeca_com_chamada_colada(const std::string& texto) {
+        std::string s = trim(texto);
+        size_t n = 0;
+        while (n < s.size() && is_ident_char(s[n])) ++n;
+        return n > 0 && n < s.size() && s[n] == '(';
+    }
+
+    // Deteta dois operandos seguidos sem operador entre eles (erro de sintaxe
+    // no Python), por exemplo: Ola mundo   |   "Ele disse "oi""
+    static bool tem_operandos_adjacentes(const std::string& t) {
+        static const std::unordered_set<std::string> OPS_PALAVRA = {"and", "or", "not", "in", "call"};
+        bool anterior_operando = false;
+        size_t i = 0;
+        while (i < t.size()) {
+            char c = t[i];
+            if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+            bool operando = false;
+            size_t j = i;
+            if (c == '"') {
+                j = i + 1;
+                while (j < t.size() && !(t[j] == '"' && t[j - 1] != '\\')) ++j;
+                if (j >= t.size()) return anterior_operando; // aspas por fechar
+                ++j;
+                operando = true;
+            } else if (is_ident_start(c) || std::isdigit(static_cast<unsigned char>(c))) {
+                while (j < t.size() && (is_ident_char(t[j]) || t[j] == '.')) ++j;
+                std::string w = t.substr(i, j - i);
+                if (OPS_PALAVRA.count(w)) { anterior_operando = false; i = j; continue; }
+                operando = true;
+            } else if (c == '(' || c == '[' || c == '{') {
+                // grupo: salta até ao fecho correspondente
+                int niv = 0;
+                bool asp = false;
+                while (j < t.size()) {
+                    char ch = t[j];
+                    if (ch == '"' && (j == 0 || t[j - 1] != '\\')) asp = !asp;
+                    else if (!asp) {
+                        if (ch == '(' || ch == '[' || ch == '{') niv++;
+                        else if ((ch == ')' || ch == ']' || ch == '}') && --niv == 0) { ++j; break; }
+                    }
+                    ++j;
+                }
+                // a( ou a[ logo a seguir a um operando é chamada/índice, não é erro
+                if (anterior_operando && (c == '(' || c == '[')) { i = j; continue; }
+                operando = true;
+            } else {
+                anterior_operando = false;
+                ++i;
+                continue;
+            }
+            if (operando && anterior_operando) return true;
+            anterior_operando = operando;
+            i = j;
+        }
+        return false;
     }
 
     void imprimir_texto(const std::string& texto_raw) {
         std::string texto = trim(texto_raw);
-        if (texto.rfind("call ", 0) == 0 && texto.find('(') == std::string::npos) {
+        if (texto.rfind("call ", 0) == 0 && !comeca_com_chamada_colada(texto.substr(5))) {
             auto r = chamar_funcao(texto.substr(5));
-            if (r.first && !r.second.is_null()) escrever_linha(r.second.to_string());
+            if (r.first && !r.second.is_null()) {
+                escrever_linha(normaliza_resultado(r.second).to_string());
+            }
             return;
         }
         size_t dot = texto.find('.');
@@ -1396,9 +1935,13 @@ struct InterpretadorBrain {
             if ((lib == "lista" || lib == "texto" || lib == "converter" || lib == "aleatorio" || lib == "ficheiro" || lib == "dicionario") &&
                 texto.find('(') == std::string::npos) {
                 auto r = executar_biblioteca_linha(texto);
-                if (r.ok && r.tem_valor) escrever_linha(r.valor.to_string());
+                if (r.ok && r.tem_valor) escrever_linha(normaliza_resultado(r.valor).to_string());
                 return;
             }
+        }
+        if (e_literal_simples(texto) && texto.find('{') == std::string::npos && texto.find('}') == std::string::npos) {
+            escrever_linha(texto.substr(1, texto.size() - 2));
+            return;
         }
         auto vit = variaveis.find(texto);
         if (vit != variaveis.end()) {
@@ -1408,8 +1951,15 @@ struct InterpretadorBrain {
         try {
             BrainValor v = eval_seguro(texto);
             escrever_linha(v.to_string());
-        } catch (const ErroAvaliacao&) {
-            throw;
+        } catch (const ErroAvaliacao& e) {
+            // Como no Python: se o texto nem sequer é uma expressão válida
+            // (ex.: .write.line Ola mundo  ou  "Ele disse "oi""), mostra-o tal como está.
+            if (e.mostrada || !tem_operandos_adjacentes(texto)) throw;
+            if (texto.size() >= 2 && texto.front() == '"' && texto.back() == '"') {
+                escrever_linha(texto.substr(1, texto.size() - 2));
+            } else {
+                escrever_linha(texto);
+            }
         } catch (...) {
             if (texto.size() >= 2 && texto.front() == '"' && texto.back() == '"') {
                 escrever_linha(texto.substr(1, texto.size() - 2));
@@ -1428,10 +1978,24 @@ struct InterpretadorBrain {
             arg = trim(arg.substr(1, arg.size() - 2));
         }
         if (arg.empty()) throw ErroAvaliacao("Use: importar \"nome.br\"");
-        if (arg[0] == '.' || arg.find("..") != std::string::npos) {
-            throw ErroAvaliacao("nome de ficheiro inválido (sem pastas; só letras, números, espaço, - _ e .)");
+        // SEGURANÇA: só um nome de ficheiro simples dentro da pasta Brain.
+        // Recusa caminhos absolutos (/etc/passwd), pastas (a/b, a\b) e "..".
+        {
+            bool valido = arg.size() <= 80 && arg[0] != '.' && arg.find("..") == std::string::npos;
+            for (unsigned char ch : arg) {
+                if (!valido) break;
+                if (!(std::isalnum(ch) || ch == ' ' || ch == '-' || ch == '_' || ch == '.' || ch >= 0x80)) valido = false;
+            }
+            if (!valido) {
+                throw ErroAvaliacao("nome de ficheiro inválido (sem pastas; só letras, números, espaço, - _ e .)");
+            }
         }
         if (arg.find('.') == std::string::npos) arg += ".br";
+        {
+            std::string ext = arg.substr(arg.find_last_of('.') + 1);
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext != "br" && ext != "brain") throw ErroAvaliacao("só se importam ficheiros .br");
+        }
 
         std::vector<std::string> nomes = {arg};
         if (arg.size() > 3 && arg.substr(arg.size() - 3) == ".br") {
@@ -1440,7 +2004,7 @@ struct InterpretadorBrain {
 
         fs::path encontrado;
         for (const auto& n : nomes) {
-            std::vector<fs::path> cands = {fs::path(rt.pasta_brain) / n, fs::path(n)};
+            std::vector<fs::path> cands = {fs::path(rt.pasta_brain) / n};
             for (const auto& c : cands) {
                 if (fs::is_regular_file(c)) { encontrado = c; break; }
             }
@@ -1485,6 +2049,8 @@ struct InterpretadorBrain {
             _executar_linha(linha);
         } catch (const ErroAvaliacao& e) {
             if (!e.mostrada) mostrar_erro("Erro: " + std::string(e.what()));
+        } catch (const ErroSintaxe&) {
+            mostrar_erro("Erro: expressão inválida");
         }
     }
 
@@ -1507,7 +2073,7 @@ struct InterpretadorBrain {
                     for (const auto& a : args) vargs.push_back(avaliar_expressao(a));
                     BrainValor r = rt.executar_cmaths_valor(cmd, vargs);
                     if (cmd == "angulo") {
-                        escrever_linha(args[0] + " graus = " + r.to_string() + " radianos");
+                        escrever_linha(BrainValor(vargs[0].as_double()).to_string() + " graus = " + r.to_string() + " radianos");
                     } else {
                         escrever_linha(r.to_string());
                     }
@@ -1527,7 +2093,7 @@ struct InterpretadorBrain {
                     for (const auto& a : args) vargs.push_back(avaliar_expressao(a));
                     BrainValor r = rt.executar_cmaths_valor(cmd, vargs);
                     if (cmd == "angulo") {
-                        escrever_linha(args[0] + " graus = " + r.to_string() + " radianos");
+                        escrever_linha(BrainValor(vargs[0].as_double()).to_string() + " graus = " + r.to_string() + " radianos");
                     } else {
                         escrever_linha(r.to_string());
                     }
@@ -1564,17 +2130,21 @@ struct InterpretadorBrain {
                 mostrar_erro("Erro: Use: soma_silencio nome valor");
                 return;
             }
-            BrainValor atual(int64_t{0});
+            BrainValor atual(int64_t{0}), n_atual, n_novo;
             auto it = variaveis.find(partes[0]);
             if (it != variaveis.end()) atual = it->second;
             BrainValor novo = avaliar_expressao(partes[1]);
-            variaveis[partes[0]] = op_somar(atual, novo);
+            if (!para_numero(atual, n_atual) || !para_numero(novo, n_novo)) {
+                mostrar_erro("Erro: Valores inválidos para soma_silencio");
+                return;
+            }
+            variaveis[partes[0]] = op_somar(n_atual, n_novo);
             return;
         }
 
         if (linha.rfind("call ", 0) == 0) {
             auto r = chamar_funcao(linha.substr(5));
-            if (r.first && !r.second.is_null()) escrever_linha(r.second.to_string());
+            if (r.first && !r.second.is_null()) escrever_linha(normaliza_resultado(r.second).to_string());
             return;
         }
 
@@ -1586,7 +2156,7 @@ struct InterpretadorBrain {
                 if (lib == "lista" || lib == "texto" || lib == "converter" || lib == "aleatorio" || lib == "ficheiro" || lib == "dicionario") {
                     auto r = executar_biblioteca_linha(linha);
                     if (r.ok && r.mostrar_direto && r.tem_valor) {
-                        escrever_linha(r.valor.to_string());
+                        escrever_linha(normaliza_resultado(r.valor).to_string());
                     }
                     return;
                 }
@@ -1645,7 +2215,7 @@ struct InterpretadorBrain {
                 mostrar_erro("Erro: Use: throw \"mensagem\"");
             } else {
                 auto r = calcular_valor(linha.substr(6));
-                if (r.first) mostrar_erro("Erro: " + r.second.to_string());
+                if (r.first) mostrar_erro("Erro: " + normaliza_resultado(r.second).to_string());
             }
             return;
         }
@@ -1685,8 +2255,41 @@ struct InterpretadorBrain {
                     mostrar_erro("Erro: Formato incorreto para declaração de variável. Use: int nome = valor");
                     return;
                 }
-                if (tipo == "char" && val_s.size() == 1 && val_s[0] != '"' && variaveis.count(val_s) == 0) {
-                    variaveis[nome] = BrainValor(val_s);
+                // Valores simples escritos à mão (20, 1.75, true, A), como no Python
+                std::string bruto = val_s;
+                while (!bruto.empty() && bruto.front() == '"') bruto.erase(bruto.begin());
+                while (!bruto.empty() && bruto.back() == '"') bruto.pop_back();
+                auto so_digitos = [](const std::string& t, size_t i) {
+                    if (i >= t.size()) return false;
+                    for (; i < t.size(); ++i) if (!std::isdigit(static_cast<unsigned char>(t[i]))) return false;
+                    return true;
+                };
+                size_t s0 = (!bruto.empty() && (bruto[0] == '+' || bruto[0] == '-')) ? 1 : 0;
+                bool e_int = so_digitos(bruto, s0);
+                bool e_float = e_int;
+                if (!e_float) {
+                    size_t ponto = bruto.find('.');
+                    e_float = ponto != std::string::npos && ponto > s0 &&
+                              so_digitos(bruto.substr(0, ponto), s0) && so_digitos(bruto, ponto + 1);
+                }
+                bool simples =
+                    (tipo == "int" && e_int) || (tipo == "float" && e_float) ||
+                    (tipo == "char" && utf8_tamanho(bruto) == 1 && !(val_s[0] == '"' && utf8_tamanho(val_s) != 3)) ||
+                    (tipo == "bool" && (bruto == "true" || bruto == "True" || bruto == "false" || bruto == "False" || bruto == "0" || bruto == "1"));
+                if (simples) {
+                    if (tipo == "int") {
+                        BrainValor iv;
+                        if (py_int_texto_valor(bruto, iv)) variaveis[nome] = iv;
+                        else mostrar_erro("Erro: Valor inválido para int");
+                    } else if (tipo == "float") {
+                        double dv;
+                        if (py_float_texto(bruto, dv)) variaveis[nome] = BrainValor(dv);
+                        else mostrar_erro("Erro: Valor inválido para float");
+                    } else if (tipo == "char") {
+                        variaveis[nome] = BrainValor(bruto);
+                    } else {
+                        variaveis[nome] = BrainValor(bruto == "true" || bruto == "True" || bruto == "1");
+                    }
                     return;
                 }
                 auto r = calcular_valor(val_s);
@@ -1701,11 +2304,60 @@ struct InterpretadorBrain {
             }
         }
 
+        // Conta solta simples (ex.: 2 + 3  ou  a * b), como a regex do Python:
+        // ^(\d+\.\d+|\w+)\s*[+-*/]\s*(\d+\.\d+|\w+)$
+        {
+            auto token = [&](size_t& i) {
+                size_t ini = i;
+                auto palavra = [&](unsigned char c) { return std::isalnum(c) || c == '_' || c >= 0x80; };
+                while (i < linha.size() && palavra(static_cast<unsigned char>(linha[i]))) ++i;
+                if (i > ini && i < linha.size() && linha[i] == '.' &&
+                    std::all_of(linha.begin() + ini, linha.begin() + i, [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+                    size_t j = i + 1;
+                    while (j < linha.size() && std::isdigit(static_cast<unsigned char>(linha[j]))) ++j;
+                    if (j > i + 1) i = j;
+                }
+                return i > ini;
+            };
+            size_t i = 0;
+            if (token(i)) {
+                size_t fim_a = i;
+                while (i < linha.size() && std::isspace(static_cast<unsigned char>(linha[i]))) ++i;
+                if (i < linha.size() && std::strchr("+-*/", linha[i]) != nullptr) {
+                    char op = linha[i++];
+                    while (i < linha.size() && std::isspace(static_cast<unsigned char>(linha[i]))) ++i;
+                    size_t ini_b = i;
+                    if (token(i) && i == linha.size() && linha.find_first_of("+-*/", ini_b) == std::string::npos &&
+                        linha.find_first_of("+-*/") == linha.find(op, fim_a)) {
+                        BrainValor a = avaliar_expressao(trim(linha.substr(0, fim_a)));
+                        BrainValor b = avaliar_expressao(trim(linha.substr(ini_b)));
+                        BrainValor na, nb;
+                        try {
+                            if (!para_numero(a, na) || !para_numero(b, nb)) throw ErroAvaliacao("x");
+                            if (op == '+') escrever_linha(normaliza_resultado(op_somar(na, nb)).to_string());
+                            else if (op == '-') escrever_linha(normaliza_resultado(op_sub(na, nb)).to_string());
+                            else if (op == '*') escrever_linha(normaliza_resultado(op_mult(na, nb)).to_string());
+                            else if (nb.as_double() == 0.0) mostrar_erro("Erro: Divisão por zero");
+                            else escrever_linha(normaliza_resultado(op_div(na, nb)).to_string());
+                        } catch (const ErroAvaliacao&) {
+                            mostrar_erro("Erro: Valores inválidos para operação");
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
               // Operações clássicas: soma / sub / multiplica / div
         for (const char* op_cmd : {"soma ", "sub ", "multiplica ", "div "}) {
             if (linha.rfind(op_cmd, 0) == 0) {
                 std::string op = trim(op_cmd);
-                auto partes = dividir_topo(linha.substr(op.size()));
+                std::vector<std::string> partes;
+                {
+                    std::istringstream iss(linha.substr(op.size()));
+                    std::string tok;
+                    while (iss >> tok) partes.push_back(tok);
+                }
                 BrainValor a, b;
                 if (partes.size() == 2) {
                     a = avaliar_expressao(partes[0]);
@@ -1717,10 +2369,19 @@ struct InterpretadorBrain {
                     mostrar_erro("Erro: Formato incorreto para operação. Use: soma a b ou soma a + a");
                     return;
                 }
-                if (op == "soma") escrever_linha(op_somar(a, b).to_string());
-                else if (op == "sub") escrever_linha(op_sub(a, b).to_string());
-                else if (op == "multiplica") escrever_linha(op_mult(a, b).to_string());
-                else if (op == "div") escrever_linha(op_div(a, b).to_string());
+                BrainValor na, nb;
+                if (!para_numero(a, na) || !para_numero(b, nb)) {
+                    mostrar_erro("Erro: Valores inválidos para operação");
+                    return;
+                }
+                if (op == "div" && nb.as_double() == 0.0) {
+                    mostrar_erro("Erro: Divisão por zero");
+                    return;
+                }
+                if (op == "soma") escrever_linha(normaliza_resultado(op_somar(na, nb)).to_string());
+                else if (op == "sub") escrever_linha(normaliza_resultado(op_sub(na, nb)).to_string());
+                else if (op == "multiplica") escrever_linha(normaliza_resultado(op_mult(na, nb)).to_string());
+                else if (op == "div") escrever_linha(normaliza_resultado(op_div(na, nb)).to_string());
                 return;
             }
         }
@@ -1731,6 +2392,8 @@ struct InterpretadorBrain {
                 escrever_linha("Limite do while: " + std::to_string(limite_ciclos) + " voltas");
             } else {
                 try {
+                    bool so_digitos = std::all_of(arg.begin(), arg.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
+                    if (!so_digitos || arg.size() > 12) throw std::invalid_argument("n");
                     int64_t n = std::stoll(arg);
                     if (n >= 1 && n <= 100000000) {
                         limite_ciclos = n;
@@ -1769,7 +2432,7 @@ struct InterpretadorBrain {
             if (sp < resto.size()) {
                 auto p = calcular_valor(resto.substr(sp));
                 if (!p.first) return;
-                pergunta = p.second.to_string();
+                pergunta = normaliza_resultado(p.second).to_string();
             }
             escrever_saida(pergunta);
             std::string entrada;
@@ -1782,8 +2445,15 @@ struct InterpretadorBrain {
                 return;
             }
             if (opts.eco_entrada) escrever_linha(entrada);
+            // Como no Python: com "." tenta float(), senão int(); se falhar fica texto
             try {
-                variaveis[nome] = parse_numero_texto(entrada);
+                if (entrada.find('.') != std::string::npos) {
+                    double dv;
+                    variaveis[nome] = py_float_texto(entrada, dv) ? BrainValor(dv) : BrainValor(entrada);
+                } else {
+                    BrainValor iv;
+                    variaveis[nome] = py_int_texto_valor(entrada, iv) ? iv : BrainValor(entrada);
+                }
             } catch (...) {
                 variaveis[nome] = BrainValor(entrada);
             }
@@ -1816,10 +2486,30 @@ struct InterpretadorBrain {
             return;
         }
 
+
         mostrar_erro("Comando desconhecido: " + linha);
     }
 
       // --- Execução de Blocos ---
+    enum class FimCorpo { Normal, Interromper, Continuar };
+
+    // Corre o corpo de um ciclo uma vez. A profundidade dos ciclos é sempre
+    // reposta (RAII), mesmo com break, continue, return ou erro.
+    FimCorpo executar_corpo_ciclo(const std::vector<std::string>& corpo, int inicio_corpo) {
+        struct Guarda {
+            int& p;
+            explicit Guarda(int& x) : p(x) { ++p; }
+            ~Guarda() { --p; }
+        } guarda(profundidade_ciclos);
+        try {
+            executar_programa(corpo, inicio_corpo);
+        } catch (const Interromper&) {
+            return FimCorpo::Interromper;
+        } catch (const Continuar&) {
+            return FimCorpo::Continuar;
+        }
+        return FimCorpo::Normal;
+    }
     void executar_programa(const std::vector<std::string>& prog, int inicio = 1) {
         verificar_parar();
         size_t i = 0;
@@ -1930,40 +2620,31 @@ struct InterpretadorBrain {
                         std::vector<BrainValor> valores;
                         try {
                             BrainValor col = eval_seguro(apos_var.substr(3));
-                            if (col.is_lista()) {
-                                valores = *std::get<ListaPtr>(col.dado);
+                            if (col.is_sequencia()) {
+                                valores = col.itens_seq();
                             } else if (col.is_str()) {
-                                for (char ch : std::get<std::string>(col.dado)) {
-                                    valores.emplace_back(std::string(1, ch));
+                                for (char32_t ch : utf8_para_u32(std::get<std::string>(col.dado))) {
+                                    valores.emplace_back(u32_para_utf8(std::u32string(1, ch)));
                                 }
                             } else if (col.is_dict()) {
-                                for (const auto& [k, _] : *std::get<DictPtr>(col.dado)) {
-                                    valores.emplace_back(k);
+                                for (const auto& kv : std::get<DictPtr>(col.dado)->itens) {
+                                    valores.emplace_back(kv.first);
                                 }
                             } else {
-                                throw ErroAvaliacao("Erro no for: só se percorre uma lista, um dicionário ou um texto");
+                                throw ErroAvaliacao("só se percorre uma lista, um dicionário ou um texto");
                             }
                         } catch (const ErroAvaliacao& e) {
                             if (!e.mostrada) mostrar_erro("Erro no for: " + std::string(e.what()));
                             i = pos_end + 1;
                             continue;
+                        } catch (const ErroSintaxe&) {
+                            mostrar_erro("Erro no for: só se percorre uma lista, um dicionário ou um texto");
+                            i = pos_end + 1;
+                            continue;
                         }
                         for (const auto& v : valores) {
                             variaveis[var_for] = v;
-                            profundidade_ciclos++;
-                            try {
-                                executar_programa(corpo, inicio + static_cast<int>(i + 1));
-                            } catch (const Interromper&) {
-                                profundidade_ciclos--;
-                                break;
-                            } catch (const Continuar&) {
-                                profundidade_ciclos--;
-                                continue;
-                            } catch (...) {
-                                profundidade_ciclos--;
-                                throw;
-                            }
-                            profundidade_ciclos--;
+                            if (executar_corpo_ciclo(corpo, inicio + static_cast<int>(i + 1)) == FimCorpo::Interromper) break;
                         }
                     } else {
                         std::string faixa = trim(apos_var.substr(1));
@@ -1984,11 +2665,15 @@ struct InterpretadorBrain {
                         }
                         int64_t ini_v = 0, fim_v = 0, step_v = 1;
                         try {
-                            ini_v = eval_seguro(ini_s).as_int();
-                            fim_v = eval_seguro(fim_s).as_int();
-                            step_v = eval_seguro(step_s).as_int();
+                            ini_v = int_python(eval_seguro(ini_s));
+                            fim_v = int_python(eval_seguro(fim_s));
+                            step_v = int_python(eval_seguro(step_s));
                         } catch (const ErroAvaliacao& e) {
                             if (!e.mostrada) mostrar_erro("Erro no for: " + std::string(e.what()));
+                            i = pos_end + 1;
+                            continue;
+                        } catch (const ErroSintaxe&) {
+                            mostrar_erro("Erro no for: valores inválidos");
                             i = pos_end + 1;
                             continue;
                         }
@@ -1999,20 +2684,7 @@ struct InterpretadorBrain {
                         }
                         for (int64_t v = ini_v; (step_v > 0) ? (v <= fim_v) : (v >= fim_v); v += step_v) {
                             variaveis[var_for] = BrainValor(v);
-                            profundidade_ciclos++;
-                            try {
-                                executar_programa(corpo, inicio + static_cast<int>(i + 1));
-                            } catch (const Interromper&) {
-                                profundidade_ciclos--;
-                                break;
-                            } catch (const Continuar&) {
-                                profundidade_ciclos--;
-                                continue;
-                            } catch (...) {
-                                profundidade_ciclos--;
-                                throw;
-                            }
-                            profundidade_ciclos--;
+                            if (executar_corpo_ciclo(corpo, inicio + static_cast<int>(i + 1)) == FimCorpo::Interromper) break;
                         }
                     }
                     i = pos_end + 1;
@@ -2086,6 +2758,9 @@ struct InterpretadorBrain {
                             if (!e.mostrada) {
                                 mostrar_erro((k == 0 ? "Erro na condição do if: " : "Erro na condição do elif: ") + std::string(e.what()));
                             }
+                            break;
+                        } catch (const ErroSintaxe&) {
+                            mostrar_erro(k == 0 ? "Erro na condição do if" : "Erro na condição do elif");
                             break;
                         }
                     }
@@ -2217,6 +2892,10 @@ struct InterpretadorBrain {
                     if (!e.mostrada) mostrar_erro("Erro no switch: " + std::string(e.what()));
                     i = pos_end + 1;
                     continue;
+                } catch (const ErroSintaxe&) {
+                    mostrar_erro("Erro no switch");
+                    i = pos_end + 1;
+                    continue;
                 }
                 int escolhido = -1;
                 bool erro_case = false;
@@ -2235,6 +2914,10 @@ struct InterpretadorBrain {
                         }
                     } catch (const ErroAvaliacao& e) {
                         if (!e.mostrada) mostrar_erro("Erro no case: " + std::string(e.what()));
+                        erro_case = true;
+                        break;
+                    } catch (const ErroSintaxe&) {
+                        mostrar_erro("Erro no case");
                         erro_case = true;
                         break;
                     }
@@ -2290,19 +2973,7 @@ struct InterpretadorBrain {
                 std::vector<std::string> corpo_do(prog.begin() + static_cast<ptrdiff_t>(i + 1), prog.begin() + static_cast<ptrdiff_t>(pos_end));
                 int64_t contador = 0;
                 while (true) {
-                    profundidade_ciclos++;
-                    try {
-                        executar_programa(corpo_do, inicio + static_cast<int>(i + 1));
-                    } catch (const Interromper&) {
-                        profundidade_ciclos--;
-                        break;
-                    } catch (const Continuar&) {
-                        profundidade_ciclos--;
-                    } catch (...) {
-                        profundidade_ciclos--;
-                        throw;
-                    }
-                    profundidade_ciclos--;
+                    if (executar_corpo_ciclo(corpo_do, inicio + static_cast<int>(i + 1)) == FimCorpo::Interromper) break;
 
                     linha_atual = inicio + static_cast<int>(pos_end);
                     bool terminou = false;
@@ -2310,6 +2981,9 @@ struct InterpretadorBrain {
                         terminou = eval_seguro(condicao).truthy();
                     } catch (const ErroAvaliacao& e) {
                         if (!e.mostrada) mostrar_erro("Erro no until: " + std::string(e.what()));
+                        break;
+                    } catch (const ErroSintaxe&) {
+                        mostrar_erro("Erro no until");
                         break;
                     }
                     if (terminou) break;
@@ -2357,21 +3031,12 @@ struct InterpretadorBrain {
                     } catch (const ErroAvaliacao& e) {
                         if (!e.mostrada) mostrar_erro("Erro no while: " + std::string(e.what()));
                         break;
+                    } catch (const ErroSintaxe&) {
+                        mostrar_erro("Erro no while");
+                        break;
                     }
                     if (!res) break;
-                    profundidade_ciclos++;
-                    try {
-                        executar_programa(corpo_w, inicio + static_cast<int>(i + 1));
-                    } catch (const Interromper&) {
-                        profundidade_ciclos--;
-                        break;
-                    } catch (const Continuar&) {
-                        profundidade_ciclos--;
-                    } catch (...) {
-                        profundidade_ciclos--;
-                        throw;
-                    }
-                    profundidade_ciclos--;
+                    if (executar_corpo_ciclo(corpo_w, inicio + static_cast<int>(i + 1)) == FimCorpo::Interromper) break;
                     contador++;
                     if (contador >= limite_ciclos) {
                         escrever_linha("Loop interrompido: limite de " + std::to_string(limite_ciclos) + " iterações");
@@ -2424,6 +3089,15 @@ ResultadoExecucao executar_codigo(const std::string& codigo, const OpcoesExecuca
     } catch (const std::exception& e) {
         vm.escrever_linha("Erro interno: " + std::string(e.what()));
         motivo = "erro_interno";
+    } catch (const Interromper&) {
+        vm.escrever_linha("Erro: break só pode ser usado dentro de um ciclo (for ou while)");
+    } catch (const Continuar&) {
+        vm.escrever_linha("Erro: continue só pode ser usado dentro de um ciclo (for ou while)");
+    } catch (const RetornoFuncao&) {
+        vm.escrever_linha("Erro: return só pode ser usado dentro de uma função");
+    } catch (...) {
+        vm.escrever_linha("Erro interno desconhecido");
+        motivo = "erro_interno";
     }
 
     vm.fechar_saida();
@@ -2442,3 +3116,58 @@ ResultadoExecucao executar_codigo(const std::string& codigo, const OpcoesExecuca
 }
 
 } // namespace brain
+
+// ============================================================
+// Interface C
+// ============================================================
+namespace {
+char* copiar_para_c(const std::string& t) {
+    char* out = static_cast<char*>(std::malloc(t.size() + 1));
+    if (out == nullptr) return nullptr;
+    std::memcpy(out, t.c_str(), t.size() + 1);
+    return out;
+}
+} // namespace
+
+extern "C" char* brain_executar(const char* codigo, const char* entradas, const char* pasta_base,
+                                double limite_seg, int* erros_out) {
+    try {
+        brain::OpcoesExecucao opts;
+        opts.eco_entrada = false;
+        opts.limite_segundos = limite_seg;
+        if (pasta_base != nullptr && *pasta_base != '\0') opts.pasta_base = pasta_base;
+        if (entradas != nullptr) {
+            std::istringstream ss(entradas);
+            std::string linha;
+            while (std::getline(ss, linha)) {
+                if (!linha.empty() && linha.back() == '\r') linha.pop_back();
+                opts.entradas.push_back(linha);
+            }
+        }
+        auto res = brain::executar_codigo(codigo != nullptr ? codigo : "", opts);
+        if (erros_out != nullptr) *erros_out = res.erros;
+        return copiar_para_c(res.saida);
+    } catch (const std::exception& e) {
+        if (erros_out != nullptr) *erros_out = -1;
+        return copiar_para_c(std::string("Erro interno: ") + e.what() + "\n");
+    } catch (...) {
+        if (erros_out != nullptr) *erros_out = -1;
+        return copiar_para_c("Erro interno desconhecido\n");
+    }
+}
+
+extern "C" char* brain_validar(const char* codigo) {
+    try {
+        std::string out;
+        for (const auto& p : brain::validar_codigo(codigo != nullptr ? codigo : "")) {
+            out += "Linha " + std::to_string(p.linha) + ": " + p.mensagem + "\n";
+        }
+        return copiar_para_c(out);
+    } catch (...) {
+        return copiar_para_c("Erro interno ao validar\n");
+    }
+}
+
+extern "C" const char* brain_versao(void) { return brain::BRAIN_VERSION; }
+
+extern "C" void brain_libertar(char* texto) { std::free(texto); }

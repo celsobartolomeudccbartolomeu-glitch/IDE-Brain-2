@@ -43,4 +43,32 @@ std::string normalizar_linha(const std::string& linha);
 
 } // namespace brain
 
+// ============================================================
+// Interface C (para Kotlin/JNI, Termux, Python ctypes, etc.)
+// Todas as strings são UTF-8. O texto devolvido tem de ser
+// libertado com brain_libertar().
+// ============================================================
+extern "C" {
+
+// Executa um programa Brain e devolve a saída (sem eco das entradas).
+//   codigo     - código-fonte Brain
+//   entradas   - linhas para .scanln.Br separadas por '\n' (pode ser NULL)
+//   pasta_base - pasta Brain (importar e ficheiro.*); NULL = "Brain"
+//   limite_seg - limite de tempo em segundos (0 = sem limite)
+//   erros_out  - se não for NULL, recebe o número de erros
+char* brain_executar(const char* codigo, const char* entradas, const char* pasta_base,
+                     double limite_seg, int* erros_out);
+
+// Valida a estrutura dos blocos. Devolve "" se estiver tudo bem, ou uma
+// linha por problema no formato "Linha N: mensagem".
+char* brain_validar(const char* codigo);
+
+// Versão do motor (não libertar).
+const char* brain_versao(void);
+
+// Liberta um texto devolvido por brain_executar / brain_validar.
+void brain_libertar(char* texto);
+
+} // extern "C"
+
 #endif // BRAIN_INTERP_HPP

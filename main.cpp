@@ -94,7 +94,7 @@ func fat n
     return n * r
 endfunc
 .write.line call fat 6
-)", "720");
+)", "Função 'fat' criada (parâmetros: n).\n720");
 
     // 4. Switch, Do/Until e Try/Catch
     verificar("04_switch_do_try", R"(
@@ -150,6 +150,54 @@ int main(int argc, char* argv[]) {
     }
 
     std::string arg1 = argv[1];
+
+    // Modo usado pela IDE e pelo executar_testes_cpp.py:
+    //   --ficheiro X.br [--entradas Y.entrada] [--pasta-base DIR] [--tempo S]
+    // Escreve em stdout só a saída do programa (sem eco das entradas) e devolve 0.
+    if (arg1 == "--ficheiro") {
+        std::string ficheiro, entradas, pasta_base = "Brain";
+        double tempo = 0.0;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            auto proximo = [&](const char* nome) -> std::string {
+                if (i + 1 >= argc) throw std::runtime_error(std::string("Falta o valor de ") + nome);
+                return argv[++i];
+            };
+            try {
+                if (a == "--ficheiro") ficheiro = proximo("--ficheiro");
+                else if (a == "--entradas") entradas = proximo("--entradas");
+                else if (a == "--pasta-base") pasta_base = proximo("--pasta-base");
+                else if (a == "--tempo") tempo = std::stod(proximo("--tempo"));
+                else { std::cerr << "Opção desconhecida: " << a << "\n"; return 2; }
+            } catch (const std::exception& e) {
+                std::cerr << e.what() << "\n";
+                return 2;
+            }
+        }
+        try {
+            std::string codigo = ler_ficheiro_texto(ficheiro);
+            OpcoesExecucao opts;
+            opts.eco_entrada = false;
+            opts.pasta_base = pasta_base;
+            opts.limite_segundos = tempo;
+            if (!entradas.empty()) {
+                std::string txt = ler_ficheiro_texto(entradas);
+                std::string linha;
+                std::istringstream ss(txt);
+                while (std::getline(ss, linha)) {
+                    if (!linha.empty() && linha.back() == '\r') linha.pop_back();
+                    opts.entradas.push_back(linha);
+                }
+            }
+            opts.saida_fn = [](const std::string& linha) { std::cout << linha << "\n" << std::flush; };
+            executar_codigo(codigo, opts);
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
+    }
+
     if (arg1 == "--bench") {
         rodar_benchmark();
         return 0;
